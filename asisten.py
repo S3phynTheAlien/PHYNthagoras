@@ -1,9 +1,10 @@
 """
 Asisten Belajar PHYNthagoras (backend).
 
-Alur:  browser siswa  ->  /api/asisten (Flask, file ini)  ->  API DeepSeek
-API Key DeepSeek HANYA disimpan di sini (dibaca dari file .env atau
-Environment Variables di hosting), tidak pernah dikirim ke browser.
+Alur:  browser siswa  ->  /api/asisten (Flask, file ini)  ->  layanan AI
+Layanan AI dipilih lewat AI_PENYEDIA di .env: deepseek, groq, atau openrouter.
+API Key HANYA disimpan di sini (dibaca dari file .env atau Environment
+Variables di hosting), tidak pernah dikirim ke browser.
 
 Aturan cara asisten membimbing siswa (Mathematical Literacy, RMT,
 Cognitive Load) ada di file asisten_aturan.md supaya mudah diedit.
@@ -11,6 +12,7 @@ Cognitive Load) ada di file asisten_aturan.md supaya mudah diedit.
 
 import json
 import os
+import re
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -39,8 +41,23 @@ def baca_env():
 
 baca_env()
 
-ALAMAT_DEEPSEEK = "https://api.deepseek.com/chat/completions"
-MODEL = os.environ.get("DEEPSEEK_MODEL", "deepseek-chat")
+# Layanan AI yang bisa dipakai. Semuanya memakai format "OpenAI-compatible",
+# jadi cara memanggilnya sama; yang beda hanya alamat, model, dan API Key.
+PENYEDIA = {
+    "deepseek": {"nama": "DeepSeek", "alamat": "https://api.deepseek.com/chat/completions",
+                 "kunci": "DEEPSEEK_API_KEY", "model": "deepseek-chat",
+                 "saldo": "platform.deepseek.com"},
+    "groq": {"nama": "Groq", "alamat": "https://api.groq.com/openai/v1/chat/completions",
+             "kunci": "GROQ_API_KEY", "model": "qwen/qwen3.8-27b",
+             "saldo": "console.groq.com"},
+    "openrouter": {"nama": "OpenRouter", "alamat": "https://openrouter.ai/api/v1/chat/completions",
+                   "kunci": "OPENROUTER_API_KEY", "model": "deepseek/deepseek-chat",
+                   "saldo": "openrouter.ai"},
+}
+PILIHAN = os.environ.get("AI_PENYEDIA", "groq").strip().lower()
+AI = PENYEDIA.get(PILIHAN, PENYEDIA["groq"])
+MODEL = (os.environ.get("AI_MODEL") or os.environ.get("DEEPSEEK_MODEL" if AI is PENYEDIA["deepseek"] else "", "")
+         or AI["model"]).strip()
 
 # Web yang boleh memanggil backend ini (CORS).
 # Laptop selalu boleh; alamat web GitHub Pages ditulis di IZIN_ASAL pada .env
@@ -67,6 +84,20 @@ def aturan_asisten():
     return teks.strip()
 
 
+def tanpa_latex(teks):
+    r"""Ubah tulisan LaTeX sederhana ($c^2$, \sqrt{225}) menjadi simbol biasa (c², √225)."""
+    ganti = [(r"\sqrt{", "√{"), (r"\times", "×"), (r"\cdot", "·"), (r"\div", ":"),
+             (r"\neq", "≠"), (r"\approx", "≈"), (r"\leq", "≤"), (r"\geq", "≥"),
+             (r"\le", "≤"), (r"\ge", "≥"),
+             (r"\(", ""), (r"\)", ""), (r"\[", ""), (r"\]", ""), ("$", "")]
+    for lama, baru in ganti:
+        teks = teks.replace(lama, baru)
+    teks = re.sub(r"√\{([^{}]*)\}", r"√\1", teks)
+    teks = re.sub(r"\^\{?2\}?", "²", teks)
+    teks = re.sub(r"\^\{?3\}?", "³", teks)
+    return teks
+
+
 def konteks_halaman(konteks):
     """Informasi tambahan: siswa sedang di halaman apa / mengerjakan soal apa."""
     if not isinstance(konteks, dict):
@@ -91,9 +122,9 @@ def tanya_asisten():
     if request.method == "OPTIONS":
         return "", 204
 
-    kunci = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    kunci = os.environ.get(AI["kunci"], "").strip()
     if not kunci:
-        return jsonify(galat="Asisten belum aktif: API Key DeepSeek belum diisi di file .env."), 503
+        return jsonify(galat=f"Asisten belum aktif: {AI['kunci']} belum diisi di file .env."), 503
 
     data = request.get_json(silent=True) or {}
     riwayat = data.get("pesan")
@@ -123,7 +154,8 @@ def tanya_asisten():
         "max_tokens": MAKS_TOKEN_JAWABAN,
         "stream": False,
     }).encode("utf-8")
-    permintaan = urllib.request.Request(ALAMAT_DEEPSEEK, data=isi, method="POST", headers={
+    permintaan = urllib.request.Request(AI["alamat"], data=isi, method="POST", headers={
+        "User-Agent": "PHYNthagoras-Asisten/1.0",
         "Content-Type": "application/json",
         "Authorization": f"Bearer {kunci}",
     })
@@ -131,16 +163,29 @@ def tanya_asisten():
     try:
         with urllib.request.urlopen(permintaan, timeout=60) as r:
             hasil = json.loads(r.read().decode("utf-8"))
-        balasan = hasil["choices"][0]["message"]["content"].strip()
+        balasan = hasil["choices"][0]["message"]["content"] or ""
+        # beberapa model menulis proses berpikirnya di <think>...</think>; buang
+        if "</think>" in balasan:
+            balasan = balasan.split("</think>", 1)[1]
+        balasan = tanpa_latex(balasan).strip()
+        if not balasan:
+            return jsonify(galat="Asisten belum bisa menjawab. Coba ulangi pertanyaanmu."), 502
     except urllib.error.HTTPError as e:
-        pesan = {401: "API Key DeepSeek salah atau tidak berlaku.",
-                 402: "Saldo DeepSeek habis. Isi ulang saldo di platform.deepseek.com.",
+        pesan = {401: f"API Key {AI['nama']} salah atau tidak berlaku.",
+                 402: f"Saldo {AI['nama']} habis. Isi ulang saldo di {AI['saldo']}.",
                  429: "Terlalu banyak pertanyaan sekaligus. Tunggu sebentar, lalu coba lagi."}
-        return jsonify(galat=pesan.get(e.code, f"DeepSeek sedang bermasalah (kode {e.code}).")), 502
+        return jsonify(galat=pesan.get(e.code, f"{AI['nama']} sedang bermasalah (kode {e.code}).")), 502
     except Exception:
-        return jsonify(galat="Tidak bisa terhubung ke DeepSeek. Coba lagi sebentar lagi."), 502
+        return jsonify(galat=f"Tidak bisa terhubung ke {AI['nama']}. Coba lagi sebentar lagi."), 502
 
     return jsonify(balasan=balasan)
+
+
+# Cek cepat apakah backend menyala (buka /api/status di browser)
+@asisten.route("/api/status")
+def status_asisten():
+    return jsonify(status="menyala", layanan=AI["nama"], model=MODEL,
+                   api_key_terisi=bool(os.environ.get(AI["kunci"], "").strip()))
 
 
 # CORS: izinkan web di GitHub Pages memanggil backend ini
